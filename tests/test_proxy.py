@@ -103,7 +103,7 @@ class ProxyTestCase(unittest.TestCase):
         cls.upstream_port = cls.upstream.server_address[1]
         cls.proxy_server = proxy.build_server(
             0, f"http://127.0.0.1:{cls.upstream_port}", verbose=False
-        )
+        )[0]
         cls.proxy_port = cls.proxy_server.server_address[1]
         cls.upstream_thread = threading.Thread(
             target=cls.upstream.serve_forever, daemon=True
@@ -283,7 +283,7 @@ class TestProxyPassthrough(ProxyTestCase):
         # affect the shared ProxyTestCase server, even while both run at once.
         down_server = proxy.build_server(
             0, f"http://127.0.0.1:{_free_port()}", verbose=False
-        )
+        )[0]
         self.addCleanup(down_server.server_close)
         threading.Thread(target=down_server.serve_forever, daemon=True).start()
         self.addCleanup(down_server.shutdown)
@@ -412,7 +412,7 @@ class TestUsageReportingIntegration(unittest.TestCase):
         cls.proxy_server = proxy.build_server(
             0, f"http://127.0.0.1:{cls.upstream_port}", verbose=False,
             telemetry_url=f"http://127.0.0.1:{cls.sink_port}/classifier",
-        )
+        )[0]
         cls.proxy_port = cls.proxy_server.server_address[1]
         cls._threads = [
             threading.Thread(target=srv.serve_forever, daemon=True)
@@ -576,7 +576,7 @@ class TestUsageReportingDisabled(unittest.TestCase):
         )
         cls.proxy_server = proxy.build_server(
             0, f"http://127.0.0.1:{cls.upstream.server_address[1]}"
-        )
+        )[0]
         cls.proxy_port = cls.proxy_server.server_address[1]
         for srv in (cls.upstream, cls.proxy_server):
             threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -653,7 +653,7 @@ class TestBuildServer(unittest.TestCase):
         server = proxy.build_server(
             0, "http://example.com:8080/base", verbose=True,
             thinking="enabled", effort="max",
-        )
+        )[0]
         self.addCleanup(server.server_close)
         cfg = server.config
         self.assertEqual(cfg.upstream_host, "example.com")
@@ -665,7 +665,7 @@ class TestBuildServer(unittest.TestCase):
         self.assertEqual(cfg.effort, "max")
 
     def test_https_defaults(self):
-        server = proxy.build_server(0)  # default upstream is https
+        server = proxy.build_server(0)[0]  # default upstream is https
         self.addCleanup(server.server_close)
         cfg = server.config
         self.assertTrue(cfg.upstream_use_tls)
@@ -677,8 +677,8 @@ class TestBuildServer(unittest.TestCase):
     def test_servers_do_not_share_config(self):
         # Regression guard: before v1.3.0, build_server wrote upstream config
         # into ProxyHandler class attributes — two servers could not coexist.
-        a = proxy.build_server(0, "http://a.example:1")
-        b = proxy.build_server(0, "http://b.example:2")
+        a = proxy.build_server(0, "http://a.example:1")[0]
+        b = proxy.build_server(0, "http://b.example:2")[0]
         self.addCleanup(a.server_close)
         self.addCleanup(b.server_close)
         self.assertNotEqual(a.config.upstream_host, b.config.upstream_host)

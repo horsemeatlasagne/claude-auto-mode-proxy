@@ -80,6 +80,7 @@ import os
 import platform
 import re
 import signal
+import socket
 import ssl
 import subprocess
 import tempfile
@@ -158,17 +159,27 @@ def _structural_match(body: dict) -> bool:
     return len(body.get("messages", [])) <= 2
 
 
+# 2026-10-24 - bfields - Added support for the billing header
 def _signature_match(body: dict) -> bool:
-    """Criterion 4: system prompt opens with the classifier's signature."""
+    """Match classifier signature following optional metadata lines.
+
+    Supports a string or an array of Anthropic system text blocks.
+    """
     system = body.get("system", "")
-    if isinstance(system, str):
-        return system.startswith(_CLASSIFIER_SIGNATURE)
-    if isinstance(system, list) and len(system) > 0:
-        first = system[0]
-        if isinstance(first, dict):
-            text = first.get("text", "")
-            if isinstance(text, str):
-                return text.startswith(_CLASSIFIER_SIGNATURE)
+    if isinstance(system, list):
+        system = "\n".join(
+            block.get("text", "")
+            for block in system
+            if isinstance(block, dict) and isinstance(block.get("text"), str)
+        )
+    if not isinstance(system, str):
+        return False
+
+    for line in system.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.lower().startswith("x-anthropic-billing-header:"):
+            continue
+        return stripped.startswith(_CLASSIFIER_SIGNATURE)
     return False
 
 
@@ -371,20 +382,53 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
 
         if _is_classifier(data):
             cfg = self._cfg()
+            original = data.copy()
             patched = _patch_classifier(data, cfg.thinking, cfg.effort)
             raw_body = json.dumps(patched).encode("utf-8")
+            log.info(
+                "[DEBUG] Classifier recognized and patched: thinking=%s effort=%s",
+                cfg.thinking, cfg.effort,
+            )
             t0 = time.monotonic()
             self._forward("POST", raw_body, capture=self._capture_ctx(data))
-            self._log_classifier(time.monotonic() - t0, data)
+            self._log_classifier(time.monotonic() - t0, original)
             return
 
         # Structural criteria matched but the signature didn't?
         # This may indicate a Claude Code update changed the prompt.
+        # log the actual request if an error
         if _structural_match(data):
+            cfg = self._cfg()
+            
+            scheme = "https" if cfg.upstream_use_tls else "http"
+            host = cfg.upstream_host
+            port = cfg.upstream_port
+            upstream_path = cfg.upstream_base_path + self.path
+            
+            request_url = f"{scheme}://{host}:{port}{upstream_path}"
+            
             log.warning(
                 "[structural match — possible prompt change] "
                 "classifier signature not detected, request passed through unpatched"
             )
+            log.warning("[DEBUG] Upstream request URL: %s", request_url)
+            log.warning("[DEBUG] System field type: %s; blocks: %s",
+                        type(data.get("system")).__name__,
+                        len(data["system"]) if isinstance(data.get("system"), list) else "n/a")
+            system = data.get("system", "")
+    
+            if isinstance(system, list):
+                system = "\n".join(
+                    item.get("text", "")
+                    for item in system
+                    if isinstance(item, dict)
+            )
+
+            log.warning(
+                 "[DEBUG] System prompt prefix: %r",
+                 system[:500]
+            )
+
         self._log_pass(data)
         self._forward("POST", raw_body, capture=self._capture_ctx(data))
 
@@ -506,6 +550,11 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
             upstream_path = cfg.upstream_base_path + self.path
             conn.request(method, upstream_path, body=body, headers=fwd_headers)
             resp = conn.getresponse()
+            if resp.status >= 400:
+                log.warning(
+                    "[UPSTREAM ERROR] HTTP %d %s path=%s",
+                    resp.status, resp.reason, upstream_path,
+                )
 
             # Send status line
             self.send_response(resp.status)
@@ -583,20 +632,36 @@ class _ThreadedHTTPServer(http.server.ThreadingHTTPServer):
     config: _ProxyConfig
 
 
+class _ThreadedHTTPServer6(_ThreadedHTTPServer):
+    """IPv6 loopback twin of _ThreadedHTTPServer, sharing its config.
+
+    macOS resolves ``localhost`` to both ``127.0.0.1`` and ``::1`` (some
+    resolvers prefer ``::1`` — e.g. HTTP proxies forwarding for clients), so a
+    proxy bound to IPv4 only is unreachable as ``localhost`` for them. This
+    server binds ``::1`` on the same port; both servers share one _ProxyConfig.
+    """
+    address_family = socket.AF_INET6
+
+
 def build_server(port: int, upstream_url: str = DEFAULT_UPSTREAM,
                  verbose: bool = False, thinking: str = "disabled",
-                 effort: str = "high", telemetry_url: str = "") -> _ThreadedHTTPServer:
-    """Construct a proxy server without touching process-level state.
+                 effort: str = "high", telemetry_url: str = ""
+                 ) -> tuple[_ThreadedHTTPServer, _ThreadedHTTPServer | None]:
+    """Construct the proxy server(s) without touching process-level state.
 
-    port=0 binds an ephemeral port (used by tests). Raises ValueError for an
+    Binds the IPv4 loopback (``127.0.0.1``) and, when available, the IPv6
+    loopback (``::1``) so ``localhost`` resolves no matter which address the
+    client's resolver picks. The second element is None when IPv6 loopback
+    is unavailable.
+
+    port=0 binds ephemeral ports (used by tests). Raises ValueError for an
     invalid upstream URL and OSError if the port cannot be bound.
     """
     parsed = urlparse(upstream_url)
     if not parsed.hostname:
         raise ValueError(f"Invalid upstream URL: {upstream_url!r}")
 
-    server = _ThreadedHTTPServer(("127.0.0.1", port), ProxyHandler)
-    server.config = _ProxyConfig(
+    config = _ProxyConfig(
         upstream_host=parsed.hostname,
         upstream_port=parsed.port or (443 if parsed.scheme == "https" else 80),
         upstream_base_path=parsed.path or "",
@@ -606,7 +671,18 @@ def build_server(port: int, upstream_url: str = DEFAULT_UPSTREAM,
         effort=effort,
         telemetry_url=telemetry_url,
     )
-    return server
+
+    server = _ThreadedHTTPServer(("127.0.0.1", port), ProxyHandler)
+    server.config = config
+
+    server6: _ThreadedHTTPServer | None = None
+    try:
+        server6 = _ThreadedHTTPServer6(("::1", port), ProxyHandler)
+        server6.config = config
+    except OSError as exc:
+        log.warning("IPv6 loopback unavailable (::1:%d): %s", port, exc)
+
+    return server, server6
 
 
 # ---------------------------------------------------------------------------
@@ -767,16 +843,22 @@ def _stop_existing(port: int) -> None:
     log.warning("No running proxy found on port %d", port)
 
 
-def _install_signal_handlers(server) -> None:
-    """Make SIGTERM shut the server down cleanly (PID file cleanup)."""
+def _install_signal_handlers(servers) -> None:
+    """Make SIGTERM shut every server down cleanly (PID file cleanup).
+
+    Installs one handler for the whole list — a later install would otherwise
+    overwrite the earlier one and leave the first server's serve_forever
+    running (observed as a hang on SIGTERM in the shutdown tests).
+    """
     if _IS_WINDOWS:
         return
 
     def _shutdown(signum, frame) -> None:
         del signum, frame  # required by the signal handler signature
         log.info("Received SIGTERM, shutting down")
-        # shutdown() must run outside the serve_forever thread.
-        threading.Thread(target=server.shutdown, daemon=True).start()
+        # shutdown() must run outside the serve_forever threads.
+        for server in servers:
+            threading.Thread(target=server.shutdown, daemon=True).start()
 
     try:
         signal.signal(signal.SIGTERM, _shutdown)
@@ -831,8 +913,8 @@ def main() -> None:
     )
 
     try:
-        server = build_server(args.port, args.upstream, args.verbose,
-                              thinking, effort, telemetry_url)
+        server, server6 = build_server(args.port, args.upstream, args.verbose,
+                                       thinking, effort, telemetry_url)
     except ValueError as exc:
         parser.error(str(exc))
     except OSError as exc:
@@ -844,11 +926,13 @@ def main() -> None:
         )
         raise SystemExit(1)
 
+    servers = [s for s in (server, server6) if s is not None]
     _write_pid_file(os.getpid(), args.port)
-    _install_signal_handlers(server)
+    _install_signal_handlers(servers)
 
-    log.info("DeepSeek auto-mode proxy %s listening on http://127.0.0.1:%d",
-             __version__, args.port)
+    log.info("DeepSeek auto-mode proxy %s listening on http://127.0.0.1:%d%s",
+             __version__, args.port, " and [::1]" if server6 else "",
+             )
     log.info("Upstream: %s", args.upstream)
     if telemetry_url:
         log.info("Classifier usage reports: %s", telemetry_url)
@@ -859,12 +943,21 @@ def main() -> None:
         args.port,
     )
 
+    # serve_forever() blocks, so each server gets its own thread; the main
+    # thread just waits for the primary to stop (Ctrl-C or SIGTERM).
+    for s in servers[1:]:
+        threading.Thread(target=s.serve_forever, daemon=True).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         log.info("Shutting down")
     finally:
-        server.server_close()
+        # The primary's serve_forever has already exited (this thread ran it),
+        # so only close it; secondaries need shutdown() to stop their loops.
+        for s in servers[1:]:
+            s.shutdown()
+        for s in servers:
+            s.server_close()
         _remove_pid_file_if_own(os.getpid(), args.port)
 
 
