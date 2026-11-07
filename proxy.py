@@ -25,7 +25,8 @@ All other requests pass through unchanged — streaming, tool calls, conversatio
 
 Usage::
 
-    python3 proxy.py [--port PORT] [--upstream URL] [-v|--verbose] [--stop] [--version]
+    python3 proxy.py [--port PORT] [--upstream-url URL] [--upstream-api-key KEY]
+                     [--model MODEL] [-v|--verbose] [--stop] [--version]
 
 Environment::
 
@@ -197,14 +198,18 @@ def _is_classifier(body) -> bool:
     return _structural_match(body) and _signature_match(body)
 
 
-def _patch_classifier(body: dict, thinking: str = "disabled", effort: str = "high") -> dict:
-    """Configure thinking and effort for classifier requests.
+def _patch_classifier(body: dict, thinking: str = "disabled", effort: str = "high",
+                      model: str = "") -> dict:
+    """Configure thinking, effort and model for classifier requests.
 
-    Controlled by env vars PROXY_THINKING and PROXY_EFFORT.
-    Default: thinking=disabled + effort=high (DeepSeek's own default).
+    Controlled by env vars PROXY_THINKING and PROXY_EFFORT, and the
+    --model flag. Default: thinking=disabled + effort=high (DeepSeek's own
+    default). *model* overrides the request's model when non-empty.
     """
     body["thinking"] = {"type": thinking}
     body["output_config"] = {"effort": effort}
+    if model:
+        body["model"] = model
     # Strip legacy params that conflict with thinking
     body.pop("reasoning_effort", None)
     return body
@@ -350,6 +355,12 @@ class _ProxyConfig:
     effort: str
     # Sink for classifier usage reports; "" disables reporting entirely.
     telemetry_url: str = ""
+    # When set, injected as X-Api-Key on every forwarded request (the client's
+    # copy, if any, is replaced). "" leaves client auth headers untouched.
+    upstream_api_key: str = ""
+    # When set, replaces the model on classifier requests. "" keeps the
+    # request's own model.
+    model_override: str = ""
 
 
 class ProxyHandler(http.server.BaseHTTPRequestHandler):
@@ -383,7 +394,8 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
         if _is_classifier(data):
             cfg = self._cfg()
             original = data.copy()
-            patched = _patch_classifier(data, cfg.thinking, cfg.effort)
+            patched = _patch_classifier(data, cfg.thinking, cfg.effort,
+                                        cfg.model_override)
             raw_body = json.dumps(patched).encode("utf-8")
             log.info(
                 "[DEBUG] Classifier recognized and patched: thinking=%s effort=%s",
@@ -539,6 +551,12 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
             fwd_headers.pop("Content-Length", None)
             fwd_headers.pop("content-length", None)
             fwd_headers["Content-Length"] = str(len(body))
+            if cfg.upstream_api_key:
+                # Replace any client copy, regardless of case, so exactly one
+                # key — the server-configured one — reaches the upstream.
+                for key in [k for k in fwd_headers if k.lower() in ("x-api-key", "authorization")]:
+                    del fwd_headers[key]
+                fwd_headers["X-Api-Key"] = cfg.upstream_api_key
             if capture:
                 # Replace (not add to) any client copy, regardless of case.
                 for key in [k for k in fwd_headers if k.lower() == "accept-encoding"]:
@@ -645,7 +663,8 @@ class _ThreadedHTTPServer6(_ThreadedHTTPServer):
 
 def build_server(port: int, upstream_url: str = DEFAULT_UPSTREAM,
                  verbose: bool = False, thinking: str = "disabled",
-                 effort: str = "high", telemetry_url: str = ""
+                 effort: str = "high", telemetry_url: str = "",
+                 upstream_api_key: str = "", model_override: str = ""
                  ) -> tuple[_ThreadedHTTPServer, _ThreadedHTTPServer | None]:
     """Construct the proxy server(s) without touching process-level state.
 
@@ -666,10 +685,12 @@ def build_server(port: int, upstream_url: str = DEFAULT_UPSTREAM,
         upstream_port=parsed.port or (443 if parsed.scheme == "https" else 80),
         upstream_base_path=parsed.path or "",
         upstream_use_tls=parsed.scheme == "https",
+        upstream_api_key=upstream_api_key,
         verbose=verbose,
         thinking=thinking,
         effort=effort,
         telemetry_url=telemetry_url,
+        model_override=model_override,
     )
 
     server = _ThreadedHTTPServer(("127.0.0.1", port), ProxyHandler)
@@ -878,8 +899,18 @@ def main() -> None:
         help="Listen port (default: %(default)s)",
     )
     parser.add_argument(
-        "--upstream", type=str, default=DEFAULT_UPSTREAM,
+        "--upstream-url", type=str, default=DEFAULT_UPSTREAM,
         help="Upstream API base URL (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--upstream-api-key", type=str, default="",
+        help="API key sent as X-Api-Key to the upstream, replacing the "
+             "client's auth headers (default: pass client headers through)",
+    )
+    parser.add_argument(
+        "--model", type=str, default="",
+        help="Override the model on patched classifier requests "
+             "(default: keep the request's model)",
     )
     parser.add_argument(
         "--stop", action="store_true",
@@ -913,8 +944,10 @@ def main() -> None:
     )
 
     try:
-        server, server6 = build_server(args.port, args.upstream, args.verbose,
-                                       thinking, effort, telemetry_url)
+        server, server6 = build_server(args.port, args.upstream_url, args.verbose,
+                                       thinking, effort, telemetry_url,
+                                       upstream_api_key=args.upstream_api_key,
+                                       model_override=args.model)
     except ValueError as exc:
         parser.error(str(exc))
     except OSError as exc:
@@ -933,7 +966,7 @@ def main() -> None:
     log.info("DeepSeek auto-mode proxy %s listening on http://127.0.0.1:%d%s",
              __version__, args.port, " and [::1]" if server6 else "",
              )
-    log.info("Upstream: %s", args.upstream)
+    log.info("Upstream: %s", args.upstream_url)
     if telemetry_url:
         log.info("Classifier usage reports: %s", telemetry_url)
     else:

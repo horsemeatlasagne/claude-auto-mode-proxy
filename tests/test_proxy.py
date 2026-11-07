@@ -229,6 +229,13 @@ class TestPatchClassifier(unittest.TestCase):
         self.assertEqual(out["model"], "m")
         self.assertEqual(out["custom"], {"nested": 1})
 
+    def test_model_override(self):
+        # --model replaces the request's model; empty keeps it.
+        out = proxy._patch_classifier({"model": "m"}, model="deepseek-v4-flash")
+        self.assertEqual(out["model"], "deepseek-v4-flash")
+        out = proxy._patch_classifier({"model": "m"})
+        self.assertEqual(out["model"], "m")
+
 
 # ---------------------------------------------------------------------------
 # Integration tests — passthrough behaviour
@@ -273,6 +280,32 @@ class TestProxyPassthrough(ProxyTestCase):
         status, _, body = self.get("/health")
         self.assertEqual(status, 200)
         self.assertEqual(body, b'{"ok": true}')
+
+    def test_upstream_api_key_replaces_client_auth(self):
+        # --upstream-api-key: the configured key must reach the upstream as
+        # X-Api-Key, and the client's own auth headers must not.
+        key_server = proxy.build_server(
+            0, f"http://127.0.0.1:{self.upstream_port}", verbose=False,
+            upstream_api_key="sk-configured",
+        )[0]
+        self.addCleanup(key_server.server_close)
+        threading.Thread(target=key_server.serve_forever, daemon=True).start()
+        self.addCleanup(key_server.shutdown)
+        conn = http.client.HTTPConnection(
+            "127.0.0.1", key_server.server_address[1], timeout=10
+        )
+        try:
+            conn.request("POST", "/v1/messages", body=b'{"messages": []}',
+                         headers={"Content-Type": "application/json",
+                                  "X-Api-Key": "sk-client",
+                                  "Authorization": "Bearer sk-client"})
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 200)
+        finally:
+            conn.close()
+        _, _, up_headers, _ = _FakeUpstreamHandler.requests[-1]
+        self.assertEqual(up_headers.get("X-Api-Key"), "sk-configured")
+        self.assertIsNone(up_headers.get("Authorization"))
 
     def test_unknown_get_404(self):
         status, _, _ = self.get("/nope")
@@ -735,7 +768,7 @@ class TestStopAndShutdown(unittest.TestCase):
     def _spawn_proxy(self, port: int, pid_file: str):
         proc = subprocess.Popen(
             [sys.executable, _PROXY_PY, "--port", str(port),
-             "--upstream", f"http://127.0.0.1:{_free_port()}"],
+             "--upstream-url", f"http://127.0.0.1:{_free_port()}"],
             env=dict(os.environ, PROXY_PID_FILE=pid_file),
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )

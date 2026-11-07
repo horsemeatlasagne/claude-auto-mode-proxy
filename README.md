@@ -49,7 +49,8 @@ python3 proxy.py --stop
 | `PROXY_PID_FILE` | any path                | `<tempdir>/deepseek-proxy.pid`      |
 | `PROXY_TELEMETRY_PATH` | any path         | unset — usage reporting off          |
 | `--port`         | any port                | `8799`                               |
-| `--upstream`     | any URL                 | `https://api.deepseek.com/anthropic` |
+| `--upstream-url` | any URL                 | `https://api.deepseek.com/anthropic` |
+| `--upstream-api-key` | any API key         | unset — client auth headers pass through |
 | `--stop`         | —                       | Stop running instance and exit       |
 | `-v`, `--verbose` | —                     | Log request details for debugging    |
 | `--version`      | —                       | Print version and exit               |
