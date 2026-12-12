@@ -205,7 +205,7 @@ class TestPatchClassifier(unittest.TestCase):
     def test_defaults(self):
         out = proxy._patch_classifier({"messages": []})
         self.assertEqual(out["thinking"], {"type": "disabled"})
-        self.assertEqual(out["output_config"], {"effort": "high"})
+        self.assertEqual(out["output_config"], {"effort": "low"})
 
     def test_custom_thinking_and_effort(self):
         out = proxy._patch_classifier(
@@ -235,6 +235,10 @@ class TestPatchClassifier(unittest.TestCase):
         self.assertEqual(out["model"], "deepseek-v4-flash")
         out = proxy._patch_classifier({"model": "m"})
         self.assertEqual(out["model"], "m")
+
+    def test_effort_override_is_applied(self):
+        out = proxy._patch_classifier({"messages": []}, effort="low")
+        self.assertEqual(out["output_config"], {"effort": "low"})
 
 
 # ---------------------------------------------------------------------------
@@ -282,8 +286,8 @@ class TestProxyPassthrough(ProxyTestCase):
         self.assertEqual(body, b'{"ok": true}')
 
     def test_upstream_api_key_replaces_client_auth(self):
-        # --upstream-api-key: the configured key must reach the upstream as
-        # X-Api-Key, and the client's own auth headers must not.
+        # --upstream-api-key: pass the configured provider key directly to the
+        # upstream; the client's own auth headers must not leak.
         key_server = proxy.build_server(
             0, f"http://127.0.0.1:{self.upstream_port}", verbose=False,
             upstream_api_key="sk-configured",

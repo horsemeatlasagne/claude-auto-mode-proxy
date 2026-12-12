@@ -26,12 +26,13 @@ All other requests pass through unchanged — streaming, tool calls, conversatio
 Usage::
 
     python3 proxy.py [--port PORT] [--upstream-url URL] [--upstream-api-key KEY]
-                     [--model MODEL] [-v|--verbose] [--stop] [--version]
+                     [--model MODEL] [--classifier-effort EFFORT]
+                     [-v|--verbose] [--stop] [--version]
 
 Environment::
 
     PROXY_THINKING=disabled|enabled  (default: disabled)
-    PROXY_EFFORT=low|high|max       (default: high)
+    PROXY_EFFORT=low|high|max       (default: high; overridden by --classifier-effort)
     PROXY_PID_FILE=<path>            (default: tempdir/deepseek-proxy.pid)
     PROXY_TELEMETRY_PATH=<path>      (default: unset — no usage reporting)
 
@@ -94,7 +95,7 @@ from urllib.parse import urlparse
 
 log = logging.getLogger("deepseek-proxy")
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 DEFAULT_UPSTREAM = "https://api.deepseek.com/anthropic"
 DEFAULT_PORT = 8799
@@ -198,7 +199,7 @@ def _is_classifier(body) -> bool:
     return _structural_match(body) and _signature_match(body)
 
 
-def _patch_classifier(body: dict, thinking: str = "disabled", effort: str = "high",
+def _patch_classifier(body: dict, thinking: str = "disabled", effort: str = "low",
                       model: str = "") -> dict:
     """Configure thinking, effort and model for classifier requests.
 
@@ -556,6 +557,8 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                 # key — the server-configured one — reaches the upstream.
                 for key in [k for k in fwd_headers if k.lower() in ("x-api-key", "authorization")]:
                     del fwd_headers[key]
+                # Pass the configured provider key directly in the same auth
+                # header that the client supplied; DeepSeek accepts X-Api-Key.
                 fwd_headers["X-Api-Key"] = cfg.upstream_api_key
             if capture:
                 # Replace (not add to) any client copy, regardless of case.
@@ -913,6 +916,11 @@ def main() -> None:
              "(default: keep the request's model)",
     )
     parser.add_argument(
+        "--classifier-effort", type=str, choices=sorted(_VALID_EFFORT),
+        default=None,
+        help="Classifier reasoning effort (overrides PROXY_EFFORT)",
+    )
+    parser.add_argument(
         "--stop", action="store_true",
         help="Stop any running proxy on the given port and exit",
     )
@@ -937,7 +945,7 @@ def main() -> None:
 
     # Load classifier config from env; warn and keep defaults on bad values.
     thinking = _env_value("PROXY_THINKING", "disabled", _VALID_THINKING)
-    effort = _env_value("PROXY_EFFORT", "high", _VALID_EFFORT)
+    effort = args.classifier_effort or _env_value("PROXY_EFFORT", "low", _VALID_EFFORT)
     telemetry_url = resolve_telemetry_url(
         os.environ.get("PROXY_TELEMETRY_PATH", ""),
         os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT", ""),

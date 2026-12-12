@@ -34,6 +34,14 @@ To re-enable thinking on classifier requests:
 PROXY_THINKING=enabled python3 proxy.py &
 ```
 
+To set classifier reasoning effort from the command line:
+
+```bash
+python3 proxy.py --classifier-effort low &
+```
+
+`--classifier-effort` takes precedence over `PROXY_EFFORT`.
+
 Stop the proxy:
 
 ```bash
@@ -51,11 +59,12 @@ python3 proxy.py --stop
 | `--port`         | any port                | `8799`                               |
 | `--upstream-url` | any URL                 | `https://api.deepseek.com/anthropic` |
 | `--upstream-api-key` | any API key         | unset — client auth headers pass through |
+| `--classifier-effort` | `low`, `high`, `max` | value of `PROXY_EFFORT` |
 | `--stop`         | —                       | Stop running instance and exit       |
 | `-v`, `--verbose` | —                     | Log request details for debugging    |
 | `--version`      | —                       | Print version and exit               |
 
-`PROXY_EFFORT` accepts the values DeepSeek's Anthropic-compatible API accepts for `output_config.effort` (`low`, `high`, `max`). Since the August 2026 docs update, all three are distinct tiers on DeepSeek V4 Pro: `low` → low, `high` → high (the default), `max` → max. The docs' requested-level table also lists `medium` and `xhigh`, but both map to `high` and are rejected by `output_config.effort`. Source: [DeepSeek Thinking Mode docs](https://api-docs.deepseek.com/guides/thinking_mode).
+`PROXY_EFFORT` accepts the values DeepSeek's Anthropic-compatible API accepts for `output_config.effort` (`low`, `high`, `max`). `--classifier-effort` is the command-line equivalent and takes precedence over `PROXY_EFFORT`. Since the August 2026 docs update, all three are distinct tiers on DeepSeek V4 Pro: `low` → low, `high` → high (the default), `max` → max. The docs' requested-level table also lists `medium` and `xhigh`, but both map to `high` and are rejected by `output_config.effort`. Source: [DeepSeek Thinking Mode docs](https://api-docs.deepseek.com/guides/thinking_mode).
 
 ## How detection works
 
